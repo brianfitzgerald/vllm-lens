@@ -146,6 +146,8 @@ def _route_hook(module: Any, args: Any, kwargs: Any) -> None:
                 module._lens_rows,
                 module._lens_batch_idx,
                 module._lens_starts,
+                module._lens_seq_lens,
+                module._lens_steer_from,
                 module._lens_meta,
                 module._lens_patches,
                 value.shape[0],
@@ -727,6 +729,8 @@ class GraphWorker(Worker):
         ).repeat(1, max_tokens)
         # The steering row of each runner index, and the runner index of each batch row.
         self._steer_rows = torch.zeros(max_reqs, dtype=torch.int64, device=device)
+        # The first steered position of each runner index: 0, or the prompt length.
+        self._steer_from = torch.zeros(max_reqs, dtype=torch.int64, device=device)
         self._batch_idx = torch.zeros(max_reqs, dtype=torch.int64, device=device)
         # The capture plan of a step with slow rows, one column per batch row (see _route),
         # and its patches: sorted tokens and values for position-list steering rows and
@@ -765,6 +769,7 @@ class GraphWorker(Worker):
                     if self._every[index]:
                         self._every[index] = 0
                         self._steer_rows[index].zero_()
+                        self._steer_from[index].zero_()
                     self._slow[index] = False
                     self._positional.pop(index, None)
                     if capture is not None and capture.full:
@@ -947,6 +952,10 @@ class GraphWorker(Worker):
         first.register_buffer(
             "_lens_starts", runner.input_buffers.query_start_loc, persistent=False
         )
+        first.register_buffer(
+            "_lens_seq_lens", runner.input_buffers.seq_lens, persistent=False
+        )
+        first.register_buffer("_lens_steer_from", self._steer_from, persistent=False)
         first.register_buffer("_lens_meta", self._meta, persistent=False)
         first.register_buffer("_lens_patches", self._patches, persistent=False)
         first._lens_sentinel = self._sentinel  # type: ignore
@@ -1019,6 +1028,8 @@ class GraphWorker(Worker):
                         self._norm[2 * index + offset].copy_(norm)
             self._every[index] = 2 * index + 1
             self._steer_rows[index].fill_(2 * index + 1)
+            generation = extra.get("_lens_salt_start") == "generation"
+            self._steer_from[index].fill_(prompt_len if generation else 0)
             if prepared.positions is not None:
                 self._positional[index] = prepared.positions
                 self._slow[index] = True

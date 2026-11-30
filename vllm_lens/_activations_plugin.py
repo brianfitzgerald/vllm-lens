@@ -60,7 +60,16 @@ if TYPE_CHECKING:
 _CAPTURE_TIMEOUT = float(os.environ.get("VLLM_LENS_CAPTURE_TIMEOUT", "120"))
 _TRANSPORTS = (None, "base64", "binary", "shm")
 # Keys of extra_args that only this plugin sets.
-_INTERNAL_KEYS = ("_steering_id", "_steer_rows", "_capture_key", "_lens_cache_salt")
+_INTERNAL_KEYS = (
+    "_steering_id",
+    "_steer_rows",
+    "_capture_key",
+    "_lens_cache_salt",
+    "_lens_salt_start",
+)
+# The request option that steers only the positions from the prompt length onward.
+STEERING_START_KEY = "steering_start"
+GENERATION = "generation"
 
 # Populated by register() with the original unpatched methods.
 _original_create_engine_config: Callable | None = None
@@ -72,6 +81,9 @@ _original_chat_full_generator: Callable | None = None
 _original_chat_stream_generator: Callable | None = None
 _original_register_routers: Callable | None = None
 _original_process_inputs: Callable | None = None
+_original_extra_keys: Callable | None = None
+# True once the block hasher adds the steering key itself; else the salt goes into cache_salt.
+_block_salt = False
 
 
 def _decode_steering_vectors(
@@ -338,9 +350,35 @@ def _patched_process_inputs(
         self, request_id, prompt, params, *args, **kwargs
     )
     salt = (getattr(params, "extra_args", None) or {}).get("_lens_cache_salt")
-    if salt:
+    if salt and not _block_salt:
         _salt_prefix_cache(request, salt)
     return request
+
+
+def _salt_start(request: Any) -> tuple[str, int] | None:
+    """The steering salt of an engine request and its first steered position, or None."""
+    params = getattr(request, "sampling_params", None)
+    extra = getattr(params, "extra_args", None) or {}
+    salt = extra.get("_lens_cache_salt")
+    if not salt:
+        return None
+    start = extra.get("_lens_salt_start", 0)
+    return salt, request.num_prompt_tokens if start == GENERATION else int(start)
+
+
+def _patched_extra_keys(
+    request: Any, start_token_idx: int, end_token_idx: int, start_mm_idx: int
+) -> Any:
+    """vLLM's block extra keys, plus the steering salt on the block that holds the first
+    steered position; the block hashes chain, so every later block differs too."""
+    assert _original_extra_keys is not None
+    keys, mm_idx = _original_extra_keys(
+        request, start_token_idx, end_token_idx, start_mm_idx
+    )
+    found = _salt_start(request)
+    if found is None or not start_token_idx <= found[1] < end_token_idx:
+        return keys, mm_idx
+    return (*(keys or ()), ("lens_steer", found[0])), mm_idx
 
 
 def _prepare_request(
@@ -356,6 +394,18 @@ def _prepare_request(
     vectors = _decode_steering_vectors(
         extra.pop("apply_steering_vectors", None), engine._lens_steering_tables
     )
+    steering_start = extra.pop(STEERING_START_KEY, None)
+    if steering_start not in (None, GENERATION):
+        raise ValueError(
+            f"{STEERING_START_KEY} must be {GENERATION!r}, not {steering_start!r}"
+        )
+    if steering_start and (
+        not vectors or any(v.position_indices is not None for v in vectors)
+    ):
+        raise ValueError(
+            f"{STEERING_START_KEY}={GENERATION!r} needs steering vectors without "
+            "position_indices"
+        )
     _reject_async_spec_positions(vllm_config, vectors, extra)
     _reject_parallel_capture(params, extra)
     LensGraphConfig.from_vllm_config(vllm_config).reject(
@@ -393,6 +443,17 @@ def _prepare_request(
                     vector.activations.detach().float().cpu().numpy().tobytes()
                 )
         extra["_lens_cache_salt"] = f"lens-steer:{digest.hexdigest()[:32]}"
+        # The first steered position: blocks before it are shared with unsteered requests.
+        lists = [v.position_indices for v in vectors]
+        extra["_lens_salt_start"] = (
+            GENERATION
+            if steering_start
+            else min(
+                (p for positions in lists if positions for p in positions), default=0
+            )
+            if None not in lists
+            else 0
+        )
     _hold_tables(engine, vectors)
     return vectors, captures
 
@@ -430,7 +491,7 @@ async def _patched_generate(
         self, self.vllm_config, params, extra, uuid.uuid4().hex
     )
     extra.pop("activations_transport", None)
-    if vectors and built:
+    if vectors and built and not _block_salt:
         _salt_prefix_cache(prompt, extra["_lens_cache_salt"])
     path = (
         capture_path(os.environ[CAPTURE_DIR_ENV], extra["_capture_key"], request_id)
@@ -826,6 +887,7 @@ def register() -> None:
     global _original_chat_stream_generator
     global _original_register_routers
     global _original_process_inputs
+    global _original_extra_keys, _block_salt
 
     from vllm import LLM
     from vllm.engine.arg_utils import EngineArgs
@@ -838,6 +900,22 @@ def register() -> None:
     # Before any engine is built: InputProcessor binds process_inputs_async at __init__.
     _original_process_inputs = InputProcessor.process_inputs
     InputProcessor.process_inputs = _patched_process_inputs  # type: ignore[reportAttributeAccessIssue]
+
+    # The block hasher of the engine core calls this function by its module name, and the
+    # block pool imports it for KV events; without the patch, the salt goes to block 0.
+    try:
+        import vllm.v1.core.block_pool as _block_pool
+        import vllm.v1.core.kv_cache_utils as _kv_cache_utils
+
+        # A second register() in one process must not wrap the patch itself.
+        current = _kv_cache_utils.generate_block_hash_extra_keys
+        if current is not _patched_extra_keys:
+            _original_extra_keys = current
+        _kv_cache_utils.generate_block_hash_extra_keys = _patched_extra_keys
+        _block_pool.generate_block_hash_extra_keys = _patched_extra_keys
+        _block_salt = True
+    except Exception as error:
+        _report_integration_failure("block-level steering salt", error)
 
     _original_generate = AsyncLLM.generate
     AsyncLLM.generate = _patched_generate  # type: ignore[reportAttributeAccessIssue]

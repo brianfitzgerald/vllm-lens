@@ -26,6 +26,8 @@ def serving_surface(monkeypatch):
         "vllm.v1.engine.input_processor": {
             "InputProcessor": type("InputProcessor", (), {"process_inputs": original})
         },
+        "vllm.v1.core.kv_cache_utils": {"generate_block_hash_extra_keys": original},
+        "vllm.v1.core.block_pool": {"generate_block_hash_extra_keys": original},
         "vllm.entrypoints.openai.completion.serving": {
             "OpenAIServingCompletion": type(
                 "Completion", (), {"request_output_to_completion_response": original}
@@ -62,6 +64,7 @@ def serving_surface(monkeypatch):
     for name in vars(plugin):
         if name.startswith("_original_"):
             monkeypatch.setattr(plugin, name, None)
+    monkeypatch.setattr(plugin, "_block_salt", False)
     monkeypatch.delenv("VLLM_LENS_DISABLE", raising=False)
     monkeypatch.delenv("VLLM_LENS_STRICT_COMPATIBILITY", raising=False)
     monkeypatch.setattr(plugin, "version", lambda _: "test-version")
@@ -146,6 +149,25 @@ def test_registration_installs_all_http_integrations(serving_surface, monkeypatc
         serving_surface["vllm.entrypoints.serve"].register_vllm_serve_api_routers
         is plugin._patched_register_routers
     )
+    for module in ("kv_cache_utils", "block_pool"):
+        hasher = serving_surface[
+            f"vllm.v1.core.{module}"
+        ].generate_block_hash_extra_keys
+        assert hasher is plugin._patched_extra_keys
+    assert plugin._block_salt
+    # A second registration in the same process keeps vLLM's function as the original.
+    original = plugin._original_extra_keys
+    plugin.register()
+    assert plugin._original_extra_keys is original
+
+
+def test_without_the_hasher_the_salt_goes_to_block_zero(serving_surface):
+    """If the block hasher cannot be patched, steered requests salt cache_salt again."""
+    delattr(
+        serving_surface["vllm.v1.core.kv_cache_utils"], "generate_block_hash_extra_keys"
+    )
+    plugin.register()
+    assert not plugin._block_salt
 
 
 def test_disable_still_bypasses_strict_registration(serving_surface, monkeypatch):

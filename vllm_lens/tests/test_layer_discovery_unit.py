@@ -40,10 +40,12 @@ class _Model(nn.Module):
 
 
 def _registry_for(model: _Model, mixer_cls: type) -> dict[str, nn.Module]:
+    """Put a ``mixer_cls`` in each layer of ``model`` and register it, as vLLM does."""
     reg: dict[str, nn.Module] = {}
     for i, layer in enumerate(model.model.layers):
         if not isinstance(layer, PPMissingLayer):
-            reg[f"model.layers.{i}.self_attn.attn"] = mixer_cls()
+            layer.self_attn.attn = mixer_cls()
+            reg[f"model.layers.{i}.self_attn.attn"] = layer.self_attn.attn
     return reg
 
 
@@ -130,7 +132,26 @@ def test_registry_rejects_prefix_without_index(monkeypatch):
     model = _Model(1)
     model.model.final_attn = _FakeMixer()
     with pytest.raises(LayerDiscoveryError, match="no integer layer index"):
-        _layers_from_registry(model, {"model.final_attn": _FakeMixer()})
+        _layers_from_registry(model, {"model.final_attn": model.model.final_attn})
+
+
+def test_registry_ignores_the_layers_of_another_model(monkeypatch):
+    """An EAGLE3 drafter registers its layer as ``model.layers.32`` in the same registry; it
+    is not a layer of the target model."""
+    monkeypatch.setattr("vllm_lens._layers._decoder_mixer_types", lambda: (_FakeMixer,))
+    model = _Model(4)
+    reg = _registry_for(model, _FakeMixer)
+    drafter = _Model(5)
+    reg.update(
+        {
+            f"drafter.{key}": value
+            for key, value in _registry_for(drafter, _FakeMixer).items()
+        }
+    )
+    reg["model.layers.4.self_attn.attn"] = drafter.model.layers[4].self_attn.attn
+    out = _layers_from_registry(model, reg)
+    assert sorted(out) == [0, 1, 2, 3]
+    assert all(out[i] is model.model.layers[i] for i in out)
 
 
 # --------------------------------------------------------------------------

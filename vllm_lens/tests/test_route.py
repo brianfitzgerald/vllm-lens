@@ -1,5 +1,6 @@
 """The route op against a per-token reference: steering rows for every token, ring rows for
-captured tokens, patches, and row 0 and the sentinel for padding tokens."""
+captured tokens, patches, row 0 before a request's first steered position, and row 0 and
+the sentinel for padding tokens."""
 
 import pytest
 import torch
@@ -7,7 +8,8 @@ import torch
 
 @pytest.mark.parametrize("seed", [0, 1, 2])
 @pytest.mark.parametrize("padding", [0, 9])
-def test_route_matches_the_per_token_plan(seed, padding):
+@pytest.mark.parametrize("steer_start", ["every", "first", "mid", "past"])
+def test_route_matches_the_per_token_plan(seed, padding, steer_start):
     from vllm_lens._route import COUNT, PATCHES, RING, SKIP, _route
 
     generator = torch.Generator().manual_seed(seed)
@@ -24,6 +26,15 @@ def test_route_matches_the_per_token_plan(seed, padding):
     # rows past the batch must not reach any token.
     rows = torch.randint(0, 13, (max_reqs,), generator=generator)
     batch_idx = torch.randperm(max_reqs, generator=generator)
+    # Tokens computed before the step, and each runner index's first steered position.
+    context = torch.randint(0, 40, (max_reqs,), generator=generator)
+    seq_lens = torch.zeros(max_reqs, dtype=torch.int32)
+    steer_from = torch.zeros(max_reqs, dtype=torch.int64)
+    for b in range(n_reqs):
+        seq_lens[b] = int(context[b]) + counts[b]
+        offset = {"every": None, "first": 0, "mid": counts[b] // 2, "past": counts[b]}
+        if offset[steer_start] is not None:
+            steer_from[batch_idx[b]] = int(context[b]) + offset[steer_start]
     plan = torch.zeros((4, max_reqs), dtype=torch.int64)
     plan[RING] = 5
     plan[RING, :n_reqs] = -1
@@ -48,7 +59,9 @@ def test_route_matches_the_per_token_plan(seed, padding):
     expected[1, :total] = sentinel
     for b in range(n_reqs):
         for t in range(bounds[b], bounds[b + 1]):
-            expected[0, t] = rows[batch_idx[b]]
+            position = int(context[b]) + t - bounds[b]
+            steered_here = position >= steer_from[batch_idx[b]]
+            expected[0, t] = rows[batch_idx[b]] if steered_here else 0
             offset = t - bounds[b] - int(plan[SKIP, b])
             if plan[RING, b] >= 0 and 0 <= offset < plan[COUNT, b]:
                 expected[1, t] = plan[RING, b] + offset
@@ -60,6 +73,8 @@ def test_route_matches_the_per_token_plan(seed, padding):
         rows.cuda(),
         batch_idx.cuda(),
         starts.cuda(),
+        seq_lens.cuda(),
+        steer_from.cuda(),
         meta,
         patches.cuda(),
         total,
@@ -83,7 +98,7 @@ def test_route_does_not_compile_again_for_new_counts():
 
     def launch(n_tokens: int) -> float:
         start = time.perf_counter()
-        _route(plan, rows, rows, starts, meta, patches, n_tokens, 99)
+        _route(plan, rows, rows, starts, starts[:64], rows, meta, patches, n_tokens, 99)
         torch.cuda.synchronize()
         return time.perf_counter() - start
 

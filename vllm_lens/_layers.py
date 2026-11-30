@@ -62,12 +62,14 @@ def _layers_from_registry(
     full module prefix (e.g. ``model.layers.7.self_attn.attn``).  The
     decoder layer is the prefix truncated at its first integer segment,
     which is a *global* index even under pipeline parallelism (non-owned
-    layers never construct, so they never register).
+    layers never construct, so they never register). Entries of other models in the
+    same registry, such as a speculative-decoding drafter, are skipped.
     """
     mixer_types = _decoder_mixer_types()
+    owned = {id(module) for module in model.modules()}
     layer_map: dict[int, torch.nn.Module] = {}
     for prefix, module in registry.items():
-        if not _is_decoder_mixer(module, mixer_types):
+        if id(module) not in owned or not _is_decoder_mixer(module, mixer_types):
             continue
         segments = prefix.split(".")
         idx_pos = next((i for i, seg in enumerate(segments) if seg.isdigit()), None)
