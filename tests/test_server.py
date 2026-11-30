@@ -6,6 +6,7 @@ system over the OpenAI-compatible HTTP API.
 
 import json
 
+import pytest
 import requests
 import torch
 
@@ -188,6 +189,29 @@ def test_steering_rows_match_steering_vectors(vllm_server):
         vllm_server, {"apply_steering_vectors": json.dumps([row.model_dump()])}
     )
     assert "not registered" in json.dumps(missing), missing
+
+
+@pytest.mark.parametrize("replace", [False, True], ids=["registered", "replaced"])
+def test_table_rows_steer_through_every_api_server(vllm_server, replace):
+    """Each request opens a new connection, so with ``VLLM_TEST_API_SERVERS`` above one the
+    requests reach every API server; each finds the table and steers as the first."""
+    vectors = torch.randn(2, 4096, generator=torch.Generator().manual_seed(1))
+    for _ in range(2 if replace else 1):
+        registered = requests.post(
+            f"{vllm_server}/v1/steering_tables",
+            json={"name": "every-server", "vectors": serialize_tensor(vectors)},
+        )
+        assert registered.status_code == 200, registered.text
+    try:
+        row = SteeringVector(table="every-server", row=1, layer_indices=[15], scale=6.0)
+        xargs = {"apply_steering_vectors": json.dumps([row.model_dump()])}
+        texts = [
+            _complete(vllm_server, xargs, temperature=0.0)["choices"][0]["text"]
+            for _ in range(16)
+        ]
+        assert len(set(texts)) == 1, texts
+    finally:
+        requests.delete(f"{vllm_server}/v1/steering_tables/every-server")
 
 
 def test_every_parallel_sample_is_steered(vllm_server):

@@ -11,7 +11,7 @@ vllm-lens worker on vLLM's V2 model runner, and patches ``AsyncLLM.generate``,
 from __future__ import annotations
 
 import asyncio
-import collections
+import atexit
 import copy
 import hashlib
 import json
@@ -24,6 +24,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Sequence
 from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -49,6 +50,7 @@ from vllm_lens._helpers._serialize import (
     serialize_tensor,
 )
 from vllm_lens._helpers.types import SteeringVector
+from vllm_lens._tables import TABLES_ENV, table_registry
 
 logger = logging.getLogger("vllm.lens")
 
@@ -86,28 +88,17 @@ _original_extra_keys: Callable | None = None
 _block_salt = False
 
 
-def _decode_steering_vectors(
-    value: Any, tables: dict[str, tuple[int, int]] | None = None
-) -> list[SteeringVector] | None:
+def _decode_steering_vectors(value: Any) -> list[SteeringVector] | None:
     """Normalise an ``apply_steering_vectors`` value (vectors, dicts or the JSON string of
-    ``vllm_xargs``), check its table rows and stamp each with the table's current version."""
+    ``vllm_xargs``)."""
     if value is None:
         return None
     if isinstance(value, str):
         value = json.loads(value)
-    vectors = [
+    return [
         v if isinstance(v, SteeringVector) else SteeringVector.model_validate(v)
         for v in value
     ]
-    for vector in vectors:
-        if vector.table is not None:
-            if tables is None or vector.table not in tables:
-                raise ValueError(f"Steering table {vector.table!r} is not registered")
-            rows, table_version = tables[vector.table]
-            if vector.row is None or vector.row >= rows:
-                raise ValueError("Steering row is out of range")
-            vector.version = table_version
-    return vectors
 
 
 def _table_rows(vectors: list[SteeringVector] | None) -> list[list[Any]] | None:
@@ -119,62 +110,6 @@ def _table_rows(vectors: list[SteeringVector] | None) -> list[list[Any]] | None:
         [v.table, v.version, v.row, v.scale, list(v.layer_indices), v.norm_match]
         for v in vectors
     ]
-
-
-def _hold_tables(engine: Any, vectors: list[SteeringVector] | None) -> None:
-    """Count a request's use of each table version it names."""
-    for vector in vectors or ():
-        if vector.table is not None:
-            engine._lens_table_users[(vector.table, vector.version)] += 1
-
-
-def _release_tables(
-    engine: Any, vectors: list[SteeringVector] | None
-) -> list[tuple[str, int]]:
-    """End a request's use of its table versions; return the replaced versions no request
-    uses any more, for the caller to drop on the workers."""
-    drop = []
-    for vector in vectors or ():
-        if vector.table is None:
-            continue
-        key = (vector.table, vector.version)
-        users = engine._lens_table_users
-        users[key] -= 1
-        current = engine._lens_steering_tables.get(vector.table)
-        if users[key] <= 0:
-            del users[key]
-            if current is None or current[1] != vector.version:
-                drop.append(key)
-    return drop
-
-
-def _replace_table(engine: Any, name: str, rows: int) -> tuple[int, int | None]:
-    """Register ``rows`` rows as a new version of table ``name``; return that version and
-    the old version to drop now, if no request uses it."""
-    old = engine._lens_steering_tables.get(name)
-    # A table registered again after its removal gets a new version, so a version names
-    # one set of contents and can key the steering's cache namespace.
-    new_version = time.time_ns() if old is None else old[1] + 1
-    engine._lens_steering_tables = {
-        **engine._lens_steering_tables,
-        name: (rows, new_version),
-    }
-    if old is None or engine._lens_table_users[(name, old[1])] > 0:
-        return new_version, None
-    return new_version, old[1]
-
-
-def _remove_table(engine: Any, name: str | None) -> list[tuple[str, int | None]]:
-    """Unregister ``name`` (or every table); return the versions to drop now."""
-    names = list(engine._lens_steering_tables) if name is None else [name]
-    tables = dict(engine._lens_steering_tables)
-    drop: list[tuple[str, int | None]] = []
-    for key in names:
-        entry = tables.pop(key, None)
-        if entry is not None and engine._lens_table_users[(key, entry[1])] <= 0:
-            drop.append((key, entry[1]))
-    engine._lens_steering_tables = tables
-    return drop
 
 
 def _reject_parallel_capture(params: SamplingParams, extra: dict[str, Any]) -> None:
@@ -313,6 +248,13 @@ def _patched_create_engine_config(self, *args, **kwargs):
             os.environ[CAPTURE_DIR_ENV] = tempfile.mkdtemp(
                 prefix="vllm-lens-", dir=root
             )
+        # The API servers that vllm serve starts after this share one table registry.
+        if not os.environ.get(TABLES_ENV):
+            root = "/dev/shm" if os.path.isdir("/dev/shm") else None
+            handle, path = tempfile.mkstemp(prefix="vllm-lens-tables-", dir=root)
+            os.close(handle)
+            atexit.register(Path(path).unlink, missing_ok=True)
+            os.environ[TABLES_ENV] = path
 
     assert _original_create_engine_config is not None
     config = _original_create_engine_config(self, *args, **kwargs)
@@ -391,9 +333,7 @@ def _prepare_request(
     _check_capture_options(extra)
     for name in _INTERNAL_KEYS:
         extra.pop(name, None)
-    vectors = _decode_steering_vectors(
-        extra.pop("apply_steering_vectors", None), engine._lens_steering_tables
-    )
+    vectors = _decode_steering_vectors(extra.pop("apply_steering_vectors", None))
     steering_start = extra.pop(STEERING_START_KEY, None)
     if steering_start not in (None, GENERATION):
         raise ValueError(
@@ -411,6 +351,8 @@ def _prepare_request(
     LensGraphConfig.from_vllm_config(vllm_config).reject(
         residual_stream=extra.get("output_residual_stream"), vectors=vectors
     )
+    # Checks each table row and stamps its version; nothing after this raises.
+    table_registry(engine).hold(vectors)
     captures = extra.get("output_residual_stream") is not None
     if captures:
         extra["_capture_key"] = key
@@ -454,7 +396,6 @@ def _prepare_request(
             if None not in lists
             else 0
         )
-    _hold_tables(engine, vectors)
     return vectors, captures
 
 
@@ -532,7 +473,7 @@ async def _patched_generate(
             await self.collective_rpc(
                 "clear_steering_data", args=(extra["_steering_id"],)
             )
-        for name, table_version in _release_tables(self, vectors):
+        for name, table_version in table_registry(self).release(vectors):
             await self.collective_rpc(
                 "clear_steering_table", args=(name, table_version)
             )
@@ -668,7 +609,7 @@ def _end_offline(self: LLM, state: dict[str, Any]) -> None:
     for steering_id in state["steering"]:
         self.collective_rpc("clear_steering_data", args=(steering_id,))
     for vectors in state["vectors"]:
-        for name, table_version in _release_tables(self, vectors):
+        for name, table_version in table_registry(self).release(vectors):
             self.collective_rpc("clear_steering_table", args=(name, table_version))
 
 
@@ -822,11 +763,13 @@ def _llm_set_steering_table(self: LLM, name: str, vectors: torch.Tensor) -> None
     that name a row in ``apply_steering_vectors``."""
     hidden = self.llm_engine.model_config.get_hidden_size()
     _check_steering_vectors(vectors, hidden)
-    table_version, drop = _replace_table(self, name, vectors.shape[0])
+    registry = table_registry(self)
+    table_version = registry.reserve()
     self.collective_rpc(
         "set_steering_table",
         args=(name, serialize_tensor(vectors.float()), table_version),
     )
+    drop = registry.publish(name, vectors.shape[0], table_version)
     if drop is not None:
         self.collective_rpc("clear_steering_table", args=(name, drop))
 
@@ -834,7 +777,7 @@ def _llm_set_steering_table(self: LLM, name: str, vectors: torch.Tensor) -> None
 def _llm_clear_steering_table(self: LLM, name: str | None = None) -> None:
     """Drop the steering table under ``name``; None drops every table. Requests in flight
     keep the versions they use."""
-    for key, table_version in _remove_table(self, name):
+    for key, table_version in table_registry(self).remove(name):
         self.collective_rpc("clear_steering_table", args=(key, table_version))
 
 
@@ -930,11 +873,6 @@ def register() -> None:
 
     LLM.set_steering_table = _llm_set_steering_table  # type: ignore[reportAttributeAccessIssue]
     LLM.clear_steering_table = _llm_clear_steering_table  # type: ignore[reportAttributeAccessIssue]
-    # Each registered table's row count and version, replaced and never mutated in place,
-    # and the requests in flight per table version.
-    for cls in (LLM, AsyncLLM):
-        cls._lens_steering_tables = {}  # type: ignore[reportAttributeAccessIssue]
-        cls._lens_table_users = collections.Counter()  # type: ignore[reportAttributeAccessIssue]
 
     try:
         from vllm.entrypoints.openai.completion.serving import (

@@ -8,6 +8,7 @@ import torch
 import vllm_lens._activations_plugin as plugin
 from vllm_lens import SteeringVector
 from vllm_lens._cudagraph import CONFIG_KEY, LensGraphConfig
+from vllm_lens._tables import TABLES_ENV
 
 plugin_graph_worker = "vllm_lens._graph_worker.GraphWorker"
 
@@ -26,6 +27,8 @@ def patched(monkeypatch):
     monkeypatch.delenv("TRITON_F32_DEFAULT", raising=False)
     monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
     monkeypatch.setenv("VLLM_LENS_CAPTURE_DIR", "/tmp")
+    # Empty counts as unset, and teardown removes what the patch sets.
+    monkeypatch.setenv(TABLES_ENV, "")
 
     def run(dtype, additional_config=None):
         args = SimpleNamespace(
@@ -68,8 +71,8 @@ def test_explicit_triton_setting_wins(patched, monkeypatch):
     ids=["capture-layers", "steer-layers", "empty"],
 )
 def test_a_layer_list_selects_the_worker_on_v2(patched, lens):
-    """A layer list selects the vllm-lens worker on the V2 runner; with none, the engine
-    is left alone."""
+    """A layer list selects the vllm-lens worker on the V2 runner and a table registry file
+    for the API servers; with none, the engine is left alone."""
     import os
 
     args = patched(torch.bfloat16, {CONFIG_KEY: lens})
@@ -77,6 +80,8 @@ def test_a_layer_list_selects_the_worker_on_v2(patched, lens):
     assert args.worker_cls == (plugin_graph_worker if armed else "auto")
     assert args.enforce_eager is False
     assert os.environ.get("VLLM_USE_V2_MODEL_RUNNER") == ("1" if armed else None)
+    path = os.environ[TABLES_ENV]
+    assert os.path.isfile(path) == armed
 
 
 def test_the_v1_runner_is_refused(patched, monkeypatch):

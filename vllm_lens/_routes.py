@@ -80,7 +80,8 @@ def _engine_client(request: Request):
 async def set_steering_table(raw_request: Request):
     """Hold ``{"name", "vectors"}`` on the workers; ``vectors`` is a ``serialize_tensor``
     dict of shape ``(N, hidden)``."""
-    from vllm_lens._activations_plugin import _check_steering_vectors, _replace_table
+    from vllm_lens._activations_plugin import _check_steering_vectors
+    from vllm_lens._tables import table_registry
 
     body = await raw_request.json()
     name = body.get("name") if isinstance(body, dict) else None
@@ -93,10 +94,13 @@ async def set_steering_table(raw_request: Request):
     except (ValueError, KeyError, TypeError) as error:
         raise HTTPException(400, str(error)) from error
     rows = vectors.shape[0]
-    version, drop = _replace_table(engine, name, rows)
+    # The workers hold a version before any API server publishes it to requests.
+    registry = table_registry(engine)
+    version = registry.reserve()
     await engine.collective_rpc(
         "set_steering_table", args=(name, body["vectors"], version)
     )
+    drop = registry.publish(name, rows, version)
     if drop is not None:
         await engine.collective_rpc("clear_steering_table", args=(name, drop))
     return JSONResponse({"status": "ok", "name": name, "rows": rows})
@@ -105,9 +109,9 @@ async def set_steering_table(raw_request: Request):
 @steering_tables_router.delete("/{name}")
 async def clear_steering_table(name: str, raw_request: Request):
     """Drop the steering table under ``name``; requests in flight keep their version."""
-    from vllm_lens._activations_plugin import _remove_table
+    from vllm_lens._tables import table_registry
 
     engine = _engine_client(raw_request)
-    for key, version in _remove_table(engine, name):
+    for key, version in table_registry(engine).remove(name):
         await engine.collective_rpc("clear_steering_table", args=(key, version))
     return JSONResponse({"status": "ok"})

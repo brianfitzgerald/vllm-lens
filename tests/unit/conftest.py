@@ -1,6 +1,5 @@
 """Fixtures for the plugin tests without vLLM or CUDA."""
 
-import collections
 import sys
 from contextlib import suppress
 from multiprocessing import shared_memory
@@ -9,6 +8,8 @@ from typing import Any
 
 import pytest
 import torch
+
+from vllm_lens._tables import TableRegistry
 
 # Layers 0 to 3 armed for capture and steering.
 ARMED = SimpleNamespace(
@@ -29,8 +30,7 @@ def _engine(collective_rpc: Any, *, offline: bool, **attrs: Any) -> SimpleNamesp
     )
     return SimpleNamespace(
         collective_rpc=collective_rpc,
-        _lens_steering_tables={},
-        _lens_table_users=collections.Counter(),
+        _lens_tables=TableRegistry(),
         **where,
         **attrs,
     )
