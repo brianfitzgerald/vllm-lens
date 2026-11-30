@@ -24,7 +24,7 @@ def test_offline_rows_release_on_error(monkeypatch, stub_engine, method):
     """Both offline entry points send rows with no RPC and release them on error."""
     calls = []
     engine = stub_engine(lambda name, args=(): calls.append((name, args)), offline=True)
-    engine._lens_steering_tables = {"t": (1, 0)}
+    engine._lens_tables.publish("t", 1, 0)
     params = _params()
     sent = []
 
@@ -36,7 +36,7 @@ def test_offline_rows_release_on_error(monkeypatch, stub_engine, method):
     with pytest.raises(RuntimeError, match="generation failed"):
         getattr(plugin, f"_patched_llm_{method}")(engine, ["prompt"], params)
     assert sent[0].extra_args["_steer_rows"] == [["t", 0, 0, 1.0, [1], False]]
-    assert not calls and not engine._lens_table_users
+    assert not calls and not engine._lens_tables.in_use()
 
 
 @pytest.mark.parametrize("replaced", [False, True])
@@ -57,12 +57,12 @@ async def test_async_rows_release_on_close(monkeypatch, stub_engine, replaced):
 
     monkeypatch.setattr(plugin, "_original_generate", original)
     engine = stub_engine(rpc, offline=False)
-    engine._lens_steering_tables = {"t": (1, 0)}
+    engine._lens_tables.publish("t", 1, 0)
     stream = plugin._patched_generate(engine, "prompt", _params(), "r")
     await anext(stream)
-    assert engine._lens_table_users[("t", 0)] == 1
+    assert engine._lens_tables.in_use() == {("t", 0): 1}
     if replaced:
-        assert plugin._replace_table(engine, "t", 1) == (1, None)
+        assert engine._lens_tables.publish("t", 1, 1) is None
     await stream.aclose()  # type: ignore[attr-defined]
-    assert not engine._lens_table_users
+    assert not engine._lens_tables.in_use()
     assert calls == ([("clear_steering_table", ("t", 0))] if replaced else [])

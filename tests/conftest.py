@@ -69,6 +69,8 @@ def vllm_server(tmp_path_factory):
     ]
     if max_len := os.environ.get("VLLM_TEST_MAX_MODEL_LEN"):
         command.extend(["--max-model-len", max_len])
+    if servers := os.environ.get("VLLM_TEST_API_SERVERS"):
+        command.extend(["--api-server-count", servers])
     # A PIPE that nobody drains can fill during model startup and deadlock.
     log_path = tmp_path_factory.mktemp("vllm-server") / "server.log"
     with log_path.open("w") as log:

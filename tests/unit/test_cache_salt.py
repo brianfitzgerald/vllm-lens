@@ -103,7 +103,7 @@ async def test_async_intervention_params(
 
     monkeypatch.setattr(plugin, "_original_generate", original)
     engine = stub_engine(rpc, offline=False)
-    engine._lens_steering_tables = {"t": (2, 5)}
+    engine._lens_tables.publish("t", 2, 5)
     async for _ in plugin._patched_generate(engine, prompt, params, "r"):
         pass
     sent = received[0]
@@ -122,7 +122,7 @@ def test_the_salt_names_the_steering(stub_engine):
     engine = stub_engine(None, offline=True)
 
     def salt(vectors: list[dict], version: int = 5) -> str:
-        engine._lens_steering_tables = {"t": (4, version)}
+        engine._lens_tables.publish("t", 4, version)
         params = SimpleNamespace(skip_reading_prefix_cache=False)
         extra = {"apply_steering_vectors": vectors}
         plugin._prepare_request(
@@ -150,11 +150,11 @@ def test_the_salt_names_the_steering(stub_engine):
 
 def test_a_table_registered_again_gets_a_new_version(stub_engine):
     """A version names one set of contents, even after the table is removed."""
-    engine = stub_engine(None, offline=True)
-    first, _ = plugin._replace_table(engine, "t", 2)
-    plugin._remove_table(engine, "t")
-    second, _ = plugin._replace_table(engine, "t", 2)
-    assert first != second
+    registry = stub_engine(None, offline=True)._lens_tables
+    first = registry.reserve()
+    registry.publish("t", 2, first)
+    registry.remove("t")
+    assert registry.reserve() != first
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -164,7 +164,7 @@ def test_offline_intervention_params(stub_engine, kind, many):
     extra, skips, salted = KINDS[kind]
     params = SimpleNamespace(extra_args=dict(extra), skip_reading_prefix_cache=False)
     engine = stub_engine(lambda *a, **k: [], offline=True)
-    engine._lens_steering_tables = {"t": (2, 5)}
+    engine._lens_tables.publish("t", 2, 5)
     state = plugin._prepare_offline_params(engine, [params, params] if many else params)
     sent = state["params"] if many else [state["params"]]
     for item in sent:
@@ -243,7 +243,7 @@ def test_the_salt_start_is_the_first_steered_position(
     """Every-position steering starts at 0, a position list at its first position, and
     generation-only steering at the prompt length."""
     engine = stub_engine(None, offline=True)
-    engine._lens_steering_tables = {"t": (4, 5)}
+    engine._lens_tables.publish("t", 4, 5)
     params = SimpleNamespace(skip_reading_prefix_cache=False)
     extra = {"apply_steering_vectors": vectors}
     if steering_start:

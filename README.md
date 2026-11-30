@@ -153,7 +153,7 @@ client.clear_steering_table("features")
 
 A request of table rows only sends no RPC: the rows ride in `extra_args`, and the worker reads them when it admits the request. Replacing or clearing a table does not change requests in flight, which keep the version they started with. A missing table or row fails before generation.
 
-Offline, use `llm.set_steering_table` and `llm.clear_steering_table`. Over HTTP, register with `POST /v1/steering_tables` (`name` and serialized `vectors`) and delete with `DELETE /v1/steering_tables/{name}`.
+Offline, use `llm.set_steering_table` and `llm.clear_steering_table`. Over HTTP, register with `POST /v1/steering_tables` (`name` and serialized `vectors`) and delete with `DELETE /v1/steering_tables/{name}`. With several API servers (data parallel), the servers share the table registry, so any of them can register a table and steer with it.
 
 ## Inspect AI provider
 
