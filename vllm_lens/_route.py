@@ -38,6 +38,8 @@ def route_kernel(
     rows,
     batch_idx,
     starts,
+    seq_lens,
+    steer_from,
     meta,
     patches,
     plan_stride,
@@ -53,7 +55,8 @@ def route_kernel(
     """Token ``t`` of batch row ``b`` (``starts`` is the runner's ``query_start_loc``) gets
     ``rows[batch_idx[b]]`` and, when it is one of the row's captured tokens, ring row
     ``base + t - start - skip``; a patch for ``t`` replaces either. Tokens past the batch
-    get row 0 and the sentinel."""
+    get row 0 and the sentinel. A token before its request's ``steer_from`` position
+    (``seq_lens`` gives each row's end position) gets row 0."""
     # The plan rows are RING, SKIP, COUNT and PATCHES, in that order.
     tokens = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     inside = tokens < n_tokens
@@ -61,6 +64,10 @@ def route_kernel(
     row = tl.maximum(_find(starts, n_reqs, tokens, STEPS), 0)
     index = tl.load(batch_idx + row, mask=real, other=0)
     steer = tl.load(rows + index, mask=real, other=0)
+    end = tl.load(starts + row + 1, mask=real, other=0).to(tl.int64)
+    position = tl.load(seq_lens + row, mask=real, other=0).to(tl.int64) - end + tokens
+    first = tl.load(steer_from + index, mask=real, other=0)
+    steer = tl.where(position >= first, steer, 0)
     base = tl.load(plan + 0 * plan_stride + row, mask=real, other=-1)
     skip = tl.load(plan + 1 * plan_stride + row, mask=real, other=0)
     count = tl.load(plan + 2 * plan_stride + row, mask=real, other=0)
@@ -87,14 +94,17 @@ def _route(
     rows: torch.Tensor,
     batch_idx: torch.Tensor,
     starts: torch.Tensor,
+    seq_lens: torch.Tensor,
+    steer_from: torch.Tensor,
     meta: torch.Tensor,
     patches: torch.Tensor,
     n_tokens: int,
     sentinel: int,
 ) -> None:
     """Write the steering row and ring row of each of the first ``n_tokens`` tokens to
-    ``meta``; ``rows`` holds each runner index's steering row, ``batch_idx`` each batch
-    row's runner index, and ``patches[kind]`` sorted tokens and their values."""
+    ``meta``; ``rows`` holds each runner index's steering row and ``steer_from`` its first
+    steered position, ``batch_idx`` each batch row's runner index, ``seq_lens`` each batch
+    row's length after the step, and ``patches[kind]`` sorted tokens and their values."""
     if n_tokens == 0:
         return
     n_reqs = starts.shape[0] - 1
@@ -103,6 +113,8 @@ def _route(
         rows,
         batch_idx,
         starts,
+        seq_lens,
+        steer_from,
         meta,
         patches,
         plan.stride(0),

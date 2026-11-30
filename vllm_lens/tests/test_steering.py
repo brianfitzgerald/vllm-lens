@@ -51,7 +51,7 @@ async def vllm_model_tp2():
 
 async def _generate(
     engine,
-    prompt: str,
+    prompt: str | dict,
     request_id: str,
     max_tokens: int = 10,
     extra_args: dict | None = None,
@@ -241,6 +241,91 @@ class TestSteering:
             == again.outputs[0].token_ids
             == fresh.outputs[0].token_ids
         )
+
+    @pytest.mark.parametrize("follower", ["unsteered", "steered"])
+    async def test_generation_only_steering_shares_only_the_prompt_kv(
+        self, vllm_model, follower
+    ):
+        """A generation-only steered request reads the prompt blocks an unsteered request
+        wrote, and its output matches an uncached run; a later request whose prompt holds
+        the steered reply reads none of the steered blocks."""
+        prompt = uuid.uuid4().hex + " The quick brown fox jumps over the lazy dog." * 20
+        block = vllm_model.vllm_config.cache_config.block_size
+        hidden_dim = vllm_model.model_config.get_hidden_size()
+        steer = {
+            "apply_steering_vectors": _make_steering_vector(
+                hidden_dim, [LAYER_IDX], scale=10.0
+            ),
+            "steering_start": "generation",
+        }
+        plain = await _generate(vllm_model, prompt, f"plain-{follower}", max_tokens=20)
+        cached = await _generate(
+            vllm_model, prompt, f"gen-{follower}", max_tokens=20, extra_args=steer
+        )
+        fresh = await _generate(
+            vllm_model,
+            prompt,
+            f"gen-fresh-{follower}",
+            max_tokens=20,
+            extra_args={**steer, "skip_reading_prefix_cache": True},
+        )
+        prompt_len = len(plain.prompt_token_ids)
+        # Every full block before the one that holds the first generated position.
+        assert cached.num_cached_tokens == (prompt_len - 1) // block * block
+        assert fresh.num_cached_tokens == 0
+        assert cached.outputs[0].token_ids == fresh.outputs[0].token_ids
+        # The first token comes from the last prompt position, which is not steered.
+        assert cached.outputs[0].token_ids[0] == plain.outputs[0].token_ids[0]
+        assert cached.outputs[0].token_ids != plain.outputs[0].token_ids
+        turn = {
+            "prompt_token_ids": list(plain.prompt_token_ids)
+            + list(cached.outputs[0].token_ids)
+        }
+        later = await _generate(
+            vllm_model,
+            turn,
+            f"later-{follower}",
+            max_tokens=1,
+            extra_args=steer if follower == "steered" else None,
+        )
+        # The steered reply was a prompt for this request, so its blocks must not be read.
+        assert later.num_cached_tokens <= prompt_len // block * block + block
+
+    async def test_generation_only_steering_leaves_the_prompt_unsteered(
+        self, vllm_model
+    ):
+        """The last prompt row of a generation-only steered request equals the unsteered
+        row; steering every position changes it."""
+        hidden_dim = vllm_model.model_config.get_hidden_size()
+        vectors = _make_steering_vector(hidden_dim, [LAYER_IDX], scale=10.0)
+        capture = {
+            "output_residual_stream": [LAYER_IDX + 1],
+            "output_residual_stream_positions": "last_prompt_token",
+            "skip_reading_prefix_cache": True,
+        }
+        rows = {}
+        for name, extra in (
+            ("plain", {}),
+            (
+                "generation",
+                {"apply_steering_vectors": vectors, "steering_start": "generation"},
+            ),
+            ("every", {"apply_steering_vectors": vectors}),
+        ):
+            result = await _generate(
+                vllm_model,
+                PROMPT,
+                f"row-{name}",
+                max_tokens=1,
+                extra_args={**capture, **extra},
+            )
+            rows[name] = result.activations["residual_stream"][..., -1, :].float()  # type: ignore[reportAttributeAccessIssue]
+
+        def error(name: str) -> float:
+            return ((rows[name] - rows["plain"]).norm() / rows["plain"].norm()).item()
+
+        assert error("generation") < 2e-2
+        assert error("every") > 0.1
 
     @pytest.mark.parametrize(
         "selector", ["last_prompt_token", None], ids=["last-token", "every-position"]
